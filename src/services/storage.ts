@@ -169,6 +169,14 @@ const STORAGE_SCHEMA_VERSION_KEY = 'schema.version';
 // differs from config.schema.version.
 const STORAGE_SCHEMA_VERSION = '2026-11-04-user-key-id';
 const REQUIRED_SCHEMA_TABLES = ['webauthn_credentials', 'webauthn_challenges', 'auth_requests', 'totp_login_replays'] as const;
+// A version marker can survive a partial restore. Check each table by name in
+// the same round trip as the indexed config lookup, without scanning sqlite_master.
+const SCHEMA_READY_SQL = [
+  'SELECT 1 AS ready FROM config WHERE key = ? AND value = ?',
+  ...REQUIRED_SCHEMA_TABLES.map(() =>
+    "AND EXISTS (SELECT 1 FROM pragma_table_list(?) WHERE schema = 'main' AND type = 'table')"
+  ),
+].join(' ');
 
 // D1-backed storage.
 // Contract:
@@ -200,16 +208,6 @@ export class StorageService {
    */
   private safeBind(stmt: D1PreparedStatement, ...values: any[]): D1PreparedStatement {
     return stmt.bind(...values.map(v => v === undefined ? null : v));
-  }
-
-  private async hasRequiredSchemaTables(): Promise<boolean> {
-    const placeholders = REQUIRED_SCHEMA_TABLES.map(() => '?').join(', ');
-    const result = await this.db
-      .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${placeholders})`)
-      .bind(...REQUIRED_SCHEMA_TABLES)
-      .all<{ name: string }>();
-    const found = new Set((result.results || []).map((row) => row.name));
-    return REQUIRED_SCHEMA_TABLES.every((table) => found.has(table));
   }
 
   private sqlChunkSize(fixedBindCount: number, bindCountPerItem = 1): number {
@@ -259,11 +257,11 @@ export class StorageService {
     if (StorageService.schemaVerified) return;
 
     await this.db.prepare('CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL)').run();
-    const schemaVersion = await getStoredConfigValue(this.db, STORAGE_SCHEMA_VERSION_KEY);
-    const schemaMissingRequiredTables = schemaVersion === STORAGE_SCHEMA_VERSION
-      ? !(await this.hasRequiredSchemaTables())
-      : true;
-    if (schemaVersion !== STORAGE_SCHEMA_VERSION || schemaMissingRequiredTables) {
+    const schemaReady = await this.db
+      .prepare(SCHEMA_READY_SQL)
+      .bind(STORAGE_SCHEMA_VERSION_KEY, STORAGE_SCHEMA_VERSION, ...REQUIRED_SCHEMA_TABLES)
+      .first<{ ready: number }>();
+    if (!schemaReady) {
       await ensureStorageSchema(this.db);
       await saveConfigValue(this.db, STORAGE_SCHEMA_VERSION_KEY, STORAGE_SCHEMA_VERSION);
     }
