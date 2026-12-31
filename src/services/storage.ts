@@ -1,6 +1,6 @@
 import { User, Cipher, Folder, Attachment, Device, Invite, AuditLog, Send, TrustedDeviceTokenSummary, RefreshTokenRecord, CustomEquivalentDomain, AccountPasskeyChallenge, AccountPasskeyChallengeScope, AccountPasskeyCredential, AuthRequestRecord } from '../types';
 import { LIMITS } from '../config/limits';
-import { ensurePushInstallationCredentials } from './push-relay';
+import { ensurePushInstallationCredentials, PUSH_INSTALLATION_ID_KEY, PUSH_INSTALLATION_KEY_KEY } from './push-relay';
 import { ensureStorageSchema } from './storage-schema';
 import {
   getConfigValue as getStoredConfigValue,
@@ -171,8 +171,11 @@ const STORAGE_SCHEMA_VERSION = '2026-11-04-user-key-id';
 const REQUIRED_SCHEMA_TABLES = ['webauthn_credentials', 'webauthn_challenges', 'auth_requests', 'totp_login_replays'] as const;
 // A version marker can survive a partial restore. Check each table by name in
 // the same round trip as the indexed config lookup, without scanning sqlite_master.
-const SCHEMA_READY_SQL = [
-  'SELECT 1 AS ready FROM config WHERE key = ? AND value = ?',
+// Only return a presence flag. Most requests never need the push credentials.
+const STARTUP_CHECK_SQL = [
+  'SELECT EXISTS (SELECT 1 FROM config WHERE key = ? AND length(trim(value)) > 0)',
+  'AND EXISTS (SELECT 1 FROM config WHERE key = ? AND length(trim(value)) > 0) AS pushReady',
+  'FROM config WHERE key = ? AND value = ?',
   ...REQUIRED_SCHEMA_TABLES.map(() =>
     "AND EXISTS (SELECT 1 FROM pragma_table_list(?) WHERE schema = 'main' AND type = 'table')"
   ),
@@ -248,24 +251,33 @@ export class StorageService {
     StorageService.lastRefreshTokenCleanupAt = nowMs;
   }
 
-  // --- Database initialization ---
-  // Strategy:
-  // - Run only once per isolate.
-  // - Execute idempotent schema SQL on first request in each isolate.
-  // - Keep statements idempotent so updates are safe.
+  private async checkDatabaseStartup(): Promise<{ pushReady: number } | null> {
+    try {
+      return await this.db
+        .prepare(STARTUP_CHECK_SQL)
+        .bind(
+          PUSH_INSTALLATION_ID_KEY, PUSH_INSTALLATION_KEY_KEY,
+          STORAGE_SCHEMA_VERSION_KEY, STORAGE_SCHEMA_VERSION, ...REQUIRED_SCHEMA_TABLES
+        )
+        .first<{ pushReady: number }>();
+    } catch (error) {
+      // Only a missing config table means a fresh install. Do not run migrations
+      // on outages, permission errors or other unexpected failures.
+      if (error instanceof Error && /\bno such table: (?:main\.)?config\b/i.test(error.message)) return null;
+      throw error;
+    }
+  }
+
+  // One read per cold isolate on an up-to-date installation.
   async initializeDatabase(): Promise<void> {
     if (StorageService.schemaVerified) return;
 
-    await this.db.prepare('CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL)').run();
-    const schemaReady = await this.db
-      .prepare(SCHEMA_READY_SQL)
-      .bind(STORAGE_SCHEMA_VERSION_KEY, STORAGE_SCHEMA_VERSION, ...REQUIRED_SCHEMA_TABLES)
-      .first<{ ready: number }>();
-    if (!schemaReady) {
+    const startup = await this.checkDatabaseStartup();
+    if (!startup) {
       await ensureStorageSchema(this.db);
       await saveConfigValue(this.db, STORAGE_SCHEMA_VERSION_KEY, STORAGE_SCHEMA_VERSION);
     }
-    await ensurePushInstallationCredentials(this.db);
+    if (!startup?.pushReady) await ensurePushInstallationCredentials(this.db);
 
     StorageService.schemaVerified = true;
   }
